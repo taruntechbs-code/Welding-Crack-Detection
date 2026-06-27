@@ -1,0 +1,12 @@
+model: yolov8n.pt
+task: detect
+epochs: 15
+imgsz: 640
+batch: 8
+device: mps
+project: outputs/train
+name: weld_detector
+data: configs/data.yaml
+exist_ok: false
+seed: 42
+deterministic: true

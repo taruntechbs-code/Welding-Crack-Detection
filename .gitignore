@@ -1,0 +1,15 @@
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+data_raw/
+data_processed/
+outputs/
+models/*.pt
+models/*.pth
+
+.ipynb_checkpoints/
+Classwise_Weld_Dataset/
+yolov8n.pt

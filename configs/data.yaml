@@ -1,0 +1,11 @@
+path: data_processed/yolo_detection
+train: images/train
+val: images/val
+nc: 5
+
+names:
+  0: Burn_Through
+  1: Excess_Penetration
+  2: Gas_Hole
+  3: Lack_of_Fusion
+  4: Metal_Projection

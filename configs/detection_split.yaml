@@ -1,0 +1,16 @@
+source_dir: data_processed
+source_labels_dir: Classwise_Weld_Dataset
+output_dir: data_processed/yolo_detection
+train_ratio: 0.8
+val_ratio: 0.2
+random_seed: 42
+file_action: copy
+overwrite_existing_output: true
+supported_extensions:
+  - .jpg
+  - .jpeg
+  - .png
+  - .bmp
+  - .tif
+  - .tiff
+  - .webp

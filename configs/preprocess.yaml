@@ -1,0 +1,17 @@
+# Current raw dataset location. If you later copy class folders into data_raw,
+# change this to: data_raw
+input_dir: Classwise_Weld_Dataset
+output_dir: data_processed
+image_size: [640, 640]
+denoise: true
+clahe: true
+morphology: none
+overwrite: false
+supported_extensions:
+  - .jpg
+  - .jpeg
+  - .png
+  - .bmp
+  - .tif
+  - .tiff
+  - .webp
