@@ -1,11 +1,13 @@
 path: data_processed/yolo_detection
 train: images/train
 val: images/val
+test: images/test
 nc: 5
 
+# Standardized class IDs 0..4 mapped from raw dataset codes (BT_3, EP_4, GH_6, LF_5, MP_2)
 names:
-  0: Burn_Through
-  1: Excess_Penetration
-  2: Gas_Hole
-  3: Lack_of_Fusion
-  4: Metal_Projection
+  0: Burn_Through        # BT_3
+  1: Excess_Penetration  # EP_4
+  2: Gas_Hole            # GH_6
+  3: Lack_of_Fusion      # LF_5
+  4: Metal_Projection    # MP_2

@@ -1,12 +1,24 @@
-opencv-python==4.13.0.*
-numpy==2.4.6
-pandas==3.0.3
-matplotlib==3.11.0
-scikit-learn==1.9.0
-pyyaml==6.0.3
-ultralytics==8.4.80
-torch==2.12.1
-torchvision
-tqdm==4.68.3
-pillow
-psutil==7.2.2
+# Core deep learning & vision backbones (portable across Colab CUDA T4 and macOS MPS)
+torch>=2.2.0
+torchvision>=0.17.0
+timm>=0.9.16
+ultralytics>=8.2.0
+
+# Image processing & augmentations
+opencv-python>=4.9.0
+albumentations>=1.4.0
+pillow>=10.0.0
+
+# Data science, stratified splitting & statistical evaluation
+numpy>=1.26.0
+pandas>=2.0.0
+scipy>=1.11.0
+scikit-learn>=1.3.0
+iterative-stratification>=0.1.9
+
+# Profiling, visualization & utilities
+thop>=0.1.1
+matplotlib>=3.8.0
+pyyaml>=6.0
+tqdm>=4.66.0
+psutil>=5.9.0

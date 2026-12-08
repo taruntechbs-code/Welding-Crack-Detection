@@ -1,12 +1,23 @@
-# Current raw dataset location. If you later copy class folders into data_raw,
-# change this to: data_raw
+# Section IV 5-Stage Radiographic Preprocessing Configuration
 input_dir: Classwise_Weld_Dataset
+manifest_path: outputs/phase1/folds_5cv.json
 output_dir: data_processed
-image_size: [640, 640]
-denoise: true
-clahe: true
-morphology: none
+stream_a_subdir: stream_a
+stream_b_subdir: stream_b
+max_stage: 5
 overwrite: false
+
+# Exact Section IV hyperparameters (native resolution preserved; no 640x640 warp)
+gamma: 1.2
+bilateral_d: 5
+bilateral_sigma_color: 50.0
+bilateral_sigma_space: 50.0
+clahe_clip_limit: 2.0
+clahe_tile_grid_size: [8, 8]
+unsharp_kernel_size: [5, 5]
+unsharp_alpha: 1.5
+tophat_kernel_size: [15, 15]
+
 supported_extensions:
   - .jpg
   - .jpeg
