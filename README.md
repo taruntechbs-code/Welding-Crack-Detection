@@ -52,10 +52,14 @@ Welding Crack Detection/
 
 ### Preprocessing & Splitting Workflow
 Before running training or explainability, the dataset is preprocessed and split.
-> [!NOTE]
-> The preprocessing and split steps are already complete. Do not rerun preprocessing or modify splits to maintain the integrity of the trained model.
+> [!IMPORTANT]
+> The train/val split is **grouped by source image**: an original and all of its
+> `_augN` variants always land in the same split. The earlier random split leaked
+> 349 of 468 val images (augmented siblings were in train), so metrics from older
+> runs (`weld_detector-*`, `weld_detector_mps_optimized`) are inflated and not
+> comparable. Retrain after re-splitting.
 
-For reference, the steps are:
+The steps are:
 1. **Raw Dataset Inspection**:
    ```bash
    python scripts/inspect_dataset.py --input-dir "Classwise_Weld_Dataset"
@@ -78,19 +82,34 @@ For reference, the steps are:
 ## 4. Model and Training
 We use the **YOLOv8** architecture optimized for real-time object detection.
 - **Device**: Apple Silicon MPS (Metal Performance Shaders) or CPU.
-- **Weights**: Trained weights are saved under `outputs/train/weld_detector-2/weights/best.pt`.
+- **Weights**: Saved under `outputs/train/<name>/weights/best.pt` (`name` from `configs/train.yaml`, default `weld_detector_m5`). Evaluate, predict and Grad-CAM use this path automatically when `--weights` is omitted.
 - **Decoupled Workflow**: Training and Explainable AI (Grad-CAM) are strictly separate steps. Grad-CAM executes post-training on the frozen weights of the model without retraining or changing the network parameters.
 
-To run training manually if needed:
-```bash
-python scripts/train_yolo.py --config configs/train.yaml
-```
+### Apple M5 (24 GB) speed settings
+`configs/train.yaml` uses the fastest settings measured on this machine
+(`optimization_report/training_benchmark.json`):
 
-To run model evaluation on the validation split:
+| Setting | Value | Why |
+|---|---|---|
+| `batch` | 8 | MPS throughput peak (25 img/s vs 21 at b16) |
+| `workers` | 0 | fastest with RAM cache on macOS |
+| `cache` | ram | dataset fits easily in 24 GB |
+| `amp` | false | AMP/half are ~20% slower on MPS (forced off by the script) |
+| `deterministic` | false | `true` nearly halves speed |
+| `plots` | false | skips per-epoch plot rendering |
+| `patience` | 15 | early-stops once val mAP plateaus |
+
+Train (≈75–90 s/epoch at 640 px):
 ```bash
-python scripts/evaluate_yolo.py \
-  --weights outputs/train/weld_detector-2/weights/best.pt \
-  --config configs/train.yaml
+source .venv/bin/activate
+python scripts/train_yolo.py
+```
+Optional CLI overrides: `--epochs`, `--batch`, `--imgsz`, `--name`
+(e.g. `--imgsz 512` is ~7% faster per epoch, with a possible accuracy cost).
+
+Evaluate on the validation split:
+```bash
+python scripts/evaluate_yolo.py
 ```
 
 ---
@@ -101,15 +120,13 @@ You can run predictions on new images using the trained YOLOv8 weights.
 ### Run Inference on a Single Image
 ```bash
 python scripts/predict_yolo.py \
-  --weights outputs/train/weld_detector-2/weights/best.pt \
-  --source data_processed/yolo_detection/images/val/BT_3_BT_0002_orig.jpg \
+  --source data_processed/yolo_detection/images/val/<image>.jpg \
   --device mps
 ```
 
 ### Run Inference on a Folder of Images
 ```bash
 python scripts/predict_yolo.py \
-  --weights outputs/train/weld_detector-2/weights/best.pt \
   --source data_processed/yolo_detection/images/val/ \
   --device mps
 ```
@@ -121,14 +138,14 @@ Prediction bounding-box images and results are saved under `outputs/predictions/
 Object detection models are often treated as black boxes. To build trust and verify model decisions, this repository includes **Grad-CAM (Gradient-weighted Class Activation Mapping)**.
 
 ### What is Grad-CAM?
-Grad-CAM calculates the gradients of a target score (in this case, the maximum classification score) with respect to the feature map activations of a chosen convolutional layer. These gradients are globally pooled to weight the activation maps, highlighting the specific regions the model "looked at" when predicting a defect.
+Grad-CAM calculates the gradients of a target score (here, the highest **class-confidence** score across all anchors — box-coordinate outputs are excluded) with respect to the feature map activations of a chosen convolutional layer. These gradients are globally pooled to weight the activation maps, highlighting the specific regions the model "looked at" when predicting a defect.
 
 ### Script Capabilities (`scripts/gradcam_yolo.py`)
 - **Single and Directory Batch Mode**: Process a single image file or an entire folder of images in a single call.
 - **Layer Listing**: Lists all model layer indexes to let you select any target layer.
 - **Model Efficiency**: Loads the YOLO weights into memory once when processing folders.
-- **Automatic Class Inference**: Automatically infers the defect class based on filename prefixes (e.g., `BT_` -> `Burn_Through`) or parent directory names.
-- **Summary Report**: Writes a comprehensive CSV summary containing metadata, status, execution timestamps, and output paths.
+- **Predicted vs Ground-Truth Class**: The heatmap explains the model's *predicted* class; the ground-truth class is inferred from filename prefixes (e.g., `BT_` -> `Burn_Through`) or parent directory names. Both are written on the overlay and in the CSV.
+- **Summary Report**: Appends to a CSV summary containing metadata, status, execution timestamps, and output paths.
 
 ---
 
@@ -141,9 +158,7 @@ source .venv/bin/activate
 ### A. List Model Layers
 Inspect the network structure to locate the final feature extraction layer index:
 ```bash
-python scripts/gradcam_yolo.py \
-  --weights outputs/train/weld_detector-2/weights/best.pt \
-  --list-layers
+python scripts/gradcam_yolo.py --list-layers
 ```
 *(In YOLOv8, layer `8` represents the final C2f layer in the backbone feature extractor, and layer `9` represents the Spatial Pyramid Pooling Fast (SPPF) layer.)*
 
@@ -151,8 +166,7 @@ python scripts/gradcam_yolo.py \
 Generate a heatmap for a single validation image using layer index `8`:
 ```bash
 python scripts/gradcam_yolo.py \
-  --weights outputs/train/weld_detector-2/weights/best.pt \
-  --image data_processed/yolo_detection/images/val/BT_3_BT_0002_orig.jpg \
+  --image data_processed/yolo_detection/images/val/<image>.jpg \
   --layer-index 8 \
   --output-dir outputs/gradcam
 ```
@@ -161,7 +175,6 @@ python scripts/gradcam_yolo.py \
 Generate heatmaps for all images inside a directory:
 ```bash
 python scripts/gradcam_yolo.py \
-  --weights outputs/train/weld_detector-2/weights/best.pt \
   --source data_processed/yolo_detection/images/val/ \
   --layer-index 8 \
   --output-dir outputs/gradcam
@@ -174,18 +187,19 @@ All Grad-CAM outputs are saved under `outputs/gradcam/`.
 
 ### Heatmap Naming Convention
 Heatmaps are saved using the format:
-`{original_image_name}_class_{class_name}_layer{layer_index}_gradcam.jpg`
+`{original_image_name}_pred_{predicted_class}_gt_{true_class}_layer{layer_index}_gradcam.jpg`
 
 *Example*:
-`BT_3_BT_0002_orig_class_Burn_Through_layer8_gradcam.jpg`
+`BT_3_BT_0002_orig_pred_Burn_Through_gt_Burn_Through_layer8_gradcam.jpg`
 
 ### Summary Log
-A processing report is automatically saved to:
+Rows are appended to:
 `outputs/gradcam/gradcam_summary.csv`
 
 The log records:
 - `Image_Name`: Original file name.
-- `Class`: Inferred defect class.
+- `Class`: Ground-truth defect class (from filename/folder).
+- `Predicted_Class` / `Confidence`: Class and score the heatmap explains.
 - `Layer_Index`: The network layer index used.
 - `Output_Path`: Relative path to the generated heatmap.
 - `Status`: `Success` or `Failed`.
@@ -228,4 +242,4 @@ python --version
 If `python` is still not found, use `python3` instead.
 
 ### Missing Output Directories
-The script will automatically create the `outputs/gradcam/` folder if it is missing. However, ensure that the trained weights file actually exists at `outputs/train/weld_detector-2/weights/best.pt`.
+The script will automatically create the `outputs/gradcam/` folder if it is missing. However, ensure that the trained weights file exists at `outputs/train/weld_detector_m5/weights/best.pt` (train first), or pass `--weights` explicitly.

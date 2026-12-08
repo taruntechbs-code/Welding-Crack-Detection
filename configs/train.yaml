@@ -1,12 +1,26 @@
+# YOLOv8n weld-defect detector, tuned for Apple M5 (24 GB unified memory, MPS).
+# Settings are from optimization_report/training_benchmark.json on this machine.
 model: yolov8n.pt
 task: detect
-epochs: 15
-imgsz: 640
-batch: 8
-device: mps
-project: outputs/train
-name: weld_detector
 data: configs/data.yaml
-exist_ok: false
+
+device: mps
+imgsz: 640          # 512 is ~7% faster per epoch; 320 is ~33% faster but loses small defects
+batch: 8            # MPS throughput peak (b4 19.5, b8 25.1, b16 20.9 img/s)
+workers: 0          # fastest with cache=ram on macOS (no spawn/pickle overhead)
+cache: ram          # whole dataset (~2.3k x 640px) fits easily in 24 GB
+amp: false          # AMP / half are slower on MPS
+deterministic: false  # true halves MPS throughput
+
+epochs: 50
+patience: 15        # stop early once val mAP plateaus
+close_mosaic: 5
+cos_lr: true
 seed: 42
-deterministic: true
+
+plots: false        # skip plot rendering each epoch
+val: true
+
+project: outputs/train
+name: weld_detector_m5
+exist_ok: false

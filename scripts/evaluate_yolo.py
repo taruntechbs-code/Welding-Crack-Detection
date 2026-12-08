@@ -15,8 +15,9 @@ from ultralytics import YOLO
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TRAIN_CONFIG = PROJECT_ROOT / "configs" / "train.yaml"
-DEFAULT_WEIGHTS = PROJECT_ROOT / "outputs" / "train" / "weld_detector" / "weights" / "best.pt"
 DEFAULT_OUTPUT_CSV = PROJECT_ROOT / "outputs" / "train_metrics.csv"
+# Inference-only: no gradients, so a larger batch than training is fine on MPS.
+EVAL_BATCH = 16
 
 
 def configure_logging() -> None:
@@ -28,6 +29,13 @@ def resolve_project_path(path_value: str | Path) -> Path:
     """Resolve a path relative to project root."""
     path = Path(path_value)
     return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+def default_weights(train_config_path: Path = DEFAULT_TRAIN_CONFIG) -> Path:
+    """Return best.pt of the run configured in train.yaml (project/name)."""
+    config = load_yaml(train_config_path)
+    project = resolve_project_path(config.get("project", "outputs/train"))
+    return project / str(config.get("name", "weld_detector_m5")) / "weights" / "best.pt"
 
 
 def load_yaml(path: Path) -> dict[str, Any]:
@@ -131,11 +139,11 @@ def evaluate(weights: Path, train_config_path: Path, output_csv: Path) -> None:
         task="detect",
         data=str(data_config_path),
         imgsz=int(train_config.get("imgsz", 640)),
-        batch=int(train_config.get("batch", 8)),
+        batch=EVAL_BATCH,
         device=device,
         project=str(PROJECT_ROOT / "outputs" / "eval"),
-        name=weights.stem,
-        exist_ok=False,
+        name=weights.parents[1].name if weights.parent.name == "weights" else weights.stem,
+        exist_ok=True,
         plots=True,
         save_json=True,
     )
@@ -148,7 +156,7 @@ def evaluate(weights: Path, train_config_path: Path, output_csv: Path) -> None:
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(description="Evaluate trained YOLO detection weights.")
-    parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
+    parser.add_argument("--weights", type=Path, default=None, help="Default: best.pt of the run in train.yaml.")
     parser.add_argument("--config", type=Path, default=DEFAULT_TRAIN_CONFIG)
     parser.add_argument("--output-csv", type=Path, default=DEFAULT_OUTPUT_CSV)
     return parser.parse_args()
@@ -158,7 +166,8 @@ def main() -> None:
     """Run evaluation from the command line."""
     configure_logging()
     args = parse_args()
-    evaluate(args.weights.resolve(), args.config.resolve(), args.output_csv.resolve())
+    weights = args.weights or default_weights(args.config.resolve())
+    evaluate(weights.resolve(), args.config.resolve(), args.output_csv.resolve())
 
 
 if __name__ == "__main__":

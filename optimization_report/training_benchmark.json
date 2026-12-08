@@ -1,0 +1,145 @@
+{
+  "mps_fallback": {
+    "forward_no_fallback": true,
+    "forward_time_s": 0.4677947079999285,
+    "unsupported_ops_detected": []
+  },
+  "profiler_timing_ms": {
+    "forward_ms_per_batch": 38.71004169996013,
+    "optimizer_ms_per_batch": 1.6714499999579857
+  },
+  "training_benchmarks": [
+    {
+      "batch": 4,
+      "imgsz": 640,
+      "deterministic": false,
+      "amp": false,
+      "half": false,
+      "epoch_time_s": 95.90495199999896,
+      "images_per_sec": 19.519325759112213,
+      "cpu_percent": 42.2,
+      "rss_mb": 5347.46875,
+      "success": true
+    },
+    {
+      "batch": 8,
+      "imgsz": 640,
+      "deterministic": false,
+      "amp": false,
+      "half": false,
+      "epoch_time_s": 74.50963491699986,
+      "images_per_sec": 25.124267513662062,
+      "cpu_percent": 41.4,
+      "rss_mb": 4653.15625,
+      "success": true
+    },
+    {
+      "batch": 16,
+      "imgsz": 640,
+      "deterministic": false,
+      "amp": false,
+      "half": false,
+      "epoch_time_s": 89.73092862500016,
+      "images_per_sec": 20.8623718564575,
+      "cpu_percent": 34.6,
+      "rss_mb": 4556.84375,
+      "success": true
+    },
+    {
+      "batch": 24,
+      "imgsz": 640,
+      "deterministic": false,
+      "amp": false,
+      "half": false,
+      "epoch_time_s": 94.57771283399961,
+      "images_per_sec": 19.793246674147074,
+      "cpu_percent": 31.0,
+      "rss_mb": 4169.359375,
+      "success": true
+    },
+    {
+      "batch": 32,
+      "imgsz": 640,
+      "deterministic": false,
+      "amp": false,
+      "half": false,
+      "epoch_time_s": 94.72810304199993,
+      "images_per_sec": 19.761822942553856,
+      "cpu_percent": 28.1,
+      "rss_mb": 4042.453125,
+      "success": true
+    },
+    {
+      "batch": 8,
+      "imgsz": 320,
+      "deterministic": false,
+      "amp": false,
+      "half": false,
+      "epoch_time_s": 55.833896207999715,
+      "images_per_sec": 33.52802020167429,
+      "cpu_percent": 85.5,
+      "rss_mb": 7486.625,
+      "success": true
+    },
+    {
+      "batch": 8,
+      "imgsz": 512,
+      "deterministic": false,
+      "amp": false,
+      "half": false,
+      "epoch_time_s": 69.82436962500105,
+      "images_per_sec": 26.810123887315676,
+      "cpu_percent": 58.5,
+      "rss_mb": 9092.984375,
+      "success": true
+    },
+    {
+      "batch": 8,
+      "imgsz": 768,
+      "deterministic": false,
+      "amp": false,
+      "half": false,
+      "epoch_time_s": 143.74365716600005,
+      "images_per_sec": 13.023183331408848,
+      "cpu_percent": 43.3,
+      "rss_mb": 5647.828125,
+      "success": true
+    },
+    {
+      "batch": 8,
+      "imgsz": 640,
+      "deterministic": false,
+      "amp": true,
+      "half": false,
+      "epoch_time_s": 91.64990349999971,
+      "images_per_sec": 20.425553421341093,
+      "cpu_percent": 37.0,
+      "rss_mb": 4330.84375,
+      "success": true
+    },
+    {
+      "batch": 8,
+      "imgsz": 640,
+      "deterministic": false,
+      "amp": false,
+      "half": true,
+      "epoch_time_s": 86.617313499999,
+      "images_per_sec": 21.61230733622351,
+      "cpu_percent": 33.5,
+      "rss_mb": 7080.140625,
+      "success": true
+    },
+    {
+      "batch": 8,
+      "imgsz": 640,
+      "deterministic": true,
+      "amp": false,
+      "half": false,
+      "epoch_time_s": 135.35945566600094,
+      "images_per_sec": 13.82984284909622,
+      "cpu_percent": 22.9,
+      "rss_mb": 5603.140625,
+      "success": true
+    }
+  ]
+}

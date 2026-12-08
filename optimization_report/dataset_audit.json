@@ -1,0 +1,55 @@
+{
+  "image_count": 2340,
+  "label_count": 2340,
+  "missing_labels": 0,
+  "orphan_labels": 0,
+  "empty_labels": 0,
+  "corrupt_images": 0,
+  "duplicate_groups": 51,
+  "duplicate_files": 104,
+  "dataset_size_bytes": 311398307,
+  "class_counts": {
+    "2": 1141,
+    "4": 1382,
+    "3": 798,
+    "1": 1111,
+    "0": 1046
+  },
+  "box_count": 5478,
+  "resolution_count": 2340,
+  "min_resolution": [
+    640,
+    640
+  ],
+  "max_resolution": [
+    640,
+    640
+  ],
+  "avg_width": 640,
+  "avg_height": 640,
+  "common_resolutions": [
+    [
+      [
+        640,
+        640
+      ],
+      2340
+    ]
+  ],
+  "invalid_label_rows": 0,
+  "sample_read_mb_s": 7643.46226237357,
+  "splits": {
+    "train": {
+      "images": 1872,
+      "labels": 1872
+    },
+    "val": {
+      "images": 468,
+      "labels": 468
+    },
+    "test": {
+      "images": 0,
+      "labels": 0
+    }
+  }
+}

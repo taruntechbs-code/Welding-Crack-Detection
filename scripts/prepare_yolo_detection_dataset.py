@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import argparse
 import logging
+import random
+import re
 import shutil
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import yaml
-from sklearn.model_selection import train_test_split
 from tqdm import tqdm
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "detection_split.yaml"
 DEFAULT_OUTPUT_CSV = PROJECT_ROOT / "outputs" / "detection_split_summary.csv"
+# Augmented copies share a source stem, e.g. BT_3_BT_0001_orig / BT_3_BT_0001_aug4.
+AUGMENT_SUFFIX_RE = re.compile(r"_(orig|aug\d+)$", re.IGNORECASE)
 YOLO_SUBDIRS = (
     "images/train",
     "images/val",
@@ -184,20 +187,50 @@ def write_pair(
     return output_image, output_label
 
 
+def source_id_for_image(image_path: Path) -> str:
+    """Return the original source ID shared by an image and its augmentations."""
+    return AUGMENT_SUFFIX_RE.sub("", image_path.stem)
+
+
 def split_pairs(
     pairs: list[tuple[Path, Path, str]],
     train_ratio: float,
     random_seed: int,
 ) -> tuple[list[tuple[Path, Path, str]], list[tuple[Path, Path, str]]]:
-    """Create a reproducible stratified train/val split."""
-    class_names = [class_name for _, _, class_name in pairs]
-    return train_test_split(
-        pairs,
-        train_size=train_ratio,
-        random_state=random_seed,
-        shuffle=True,
-        stratify=class_names,
-    )
+    """Create a reproducible, class-stratified, source-grouped train/val split.
+
+    All augmentations of one source image are kept in the same split so the
+    validation set never contains near-duplicates of training images.
+    """
+    groups: dict[str, dict[str, list[tuple[Path, Path, str]]]] = defaultdict(lambda: defaultdict(list))
+    for pair in pairs:
+        image_path, _, class_name = pair
+        groups[class_name][source_id_for_image(image_path)].append(pair)
+
+    rng = random.Random(random_seed)
+    train_pairs: list[tuple[Path, Path, str]] = []
+    val_pairs: list[tuple[Path, Path, str]] = []
+    for class_name in sorted(groups):
+        source_ids = sorted(groups[class_name])
+        rng.shuffle(source_ids)
+        class_total = sum(len(groups[class_name][sid]) for sid in source_ids)
+        target_val = round(class_total * (1.0 - train_ratio))
+        val_count = 0
+        for sid in source_ids:
+            members = groups[class_name][sid]
+            # Fill validation first until the target image count is reached.
+            if val_count < target_val and (
+                abs(target_val - (val_count + len(members))) <= abs(target_val - val_count)
+            ):
+                val_pairs.extend(members)
+                val_count += len(members)
+            else:
+                train_pairs.extend(members)
+        logging.info(
+            "%s: %d sources, %d images -> train=%d val=%d",
+            class_name, len(source_ids), class_total, class_total - val_count, val_count,
+        )
+    return train_pairs, val_pairs
 
 
 def print_split_summary(dataframe: pd.DataFrame, output_dir: Path, output_csv: Path) -> None:

@@ -6,12 +6,22 @@ import argparse
 from pathlib import Path
 
 import torch
+import yaml
 from ultralytics import YOLO
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_WEIGHTS = PROJECT_ROOT / "outputs" / "train" / "weld_detector" / "weights" / "best.pt"
+DEFAULT_TRAIN_CONFIG = PROJECT_ROOT / "configs" / "train.yaml"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "outputs" / "predictions"
+
+
+def default_weights() -> Path:
+    """Return best.pt of the run configured in configs/train.yaml."""
+    with DEFAULT_TRAIN_CONFIG.open("r", encoding="utf-8") as file:
+        config = yaml.safe_load(file) or {}
+    project = Path(config.get("project", "outputs/train"))
+    project = project if project.is_absolute() else PROJECT_ROOT / project
+    return project / str(config.get("name", "weld_detector_m5")) / "weights" / "best.pt"
 
 
 def select_device(requested_device: str) -> str:
@@ -46,7 +56,7 @@ def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(description="Run YOLO prediction on an image or folder.")
     parser.add_argument("--source", type=Path, required=True, help="Input image or folder.")
-    parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
+    parser.add_argument("--weights", type=Path, default=None, help="Default: best.pt of the run in train.yaml.")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--device", type=str, default="mps")
@@ -57,7 +67,7 @@ def main() -> None:
     """Run prediction from the command line."""
     args = parse_args()
     predict(
-        weights=args.weights.resolve(),
+        weights=(args.weights or default_weights()).resolve(),
         source=args.source.resolve(),
         output_dir=args.output_dir.resolve(),
         conf=args.conf,

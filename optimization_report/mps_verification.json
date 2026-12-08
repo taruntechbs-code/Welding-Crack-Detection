@@ -1,0 +1,21 @@
+{
+  "mps_available": true,
+  "mps_built": true,
+  "cuda_available": false,
+  "tensor_device": "mps:0",
+  "param_devices": [
+    "mps:0"
+  ],
+  "grad_devices": [
+    "mps:0"
+  ],
+  "loss_device": "mps:0",
+  "optimizer_state_devices": [],
+  "basic_backward_no_fallback": true,
+  "yolo_param_devices_sample": [
+    "mps:0"
+  ],
+  "yolo_forward_seconds": 1.594597166999847,
+  "yolo_forward_output_type": "<class 'tuple'>",
+  "yolo_forward_no_fallback": true
+}

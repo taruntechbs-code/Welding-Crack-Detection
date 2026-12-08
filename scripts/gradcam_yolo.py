@@ -14,8 +14,19 @@ from ultralytics import YOLO
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_WEIGHTS = PROJECT_ROOT / "outputs" / "train" / "weld_detector-2" / "weights" / "best.pt"
+DEFAULT_TRAIN_CONFIG = PROJECT_ROOT / "configs" / "train.yaml"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "outputs" / "gradcam"
+
+
+def default_weights() -> Path:
+    """Return best.pt of the run configured in configs/train.yaml."""
+    import yaml
+
+    with DEFAULT_TRAIN_CONFIG.open("r", encoding="utf-8") as file:
+        config = yaml.safe_load(file) or {}
+    project = Path(config.get("project", "outputs/train"))
+    project = project if project.is_absolute() else PROJECT_ROOT / project
+    return project / str(config.get("name", "weld_detector_m5")) / "weights" / "best.pt"
 
 CLASS_PREFIX_MAP = {
     "BT": "Burn_Through",
@@ -54,13 +65,20 @@ def load_image_tensor(image_path: Path, image_size: int, device: str) -> tuple[n
     return resized, tensor.to(device)
 
 
-def choose_score(output: object) -> torch.Tensor:
-    """Choose a scalar score from a YOLO forward output for backpropagation."""
+def choose_score(output: object) -> tuple[torch.Tensor, int]:
+    """Return the highest class-confidence score and its class index.
+
+    In eval mode a YOLOv8 Detect head returns ``(1, 4 + nc, anchors)``; rows
+    0-3 are box coordinates (pixels) and must not be used as the CAM target.
+    """
     if isinstance(output, (list, tuple)):
         output = output[0]
-    if not torch.is_tensor(output):
-        raise TypeError("Unexpected YOLO output type for Grad-CAM.")
-    return output.max()
+    if not torch.is_tensor(output) or output.ndim != 3 or output.shape[1] <= 4:
+        raise TypeError("Unexpected YOLO output shape for Grad-CAM.")
+    class_scores = output[0, 4:, :]
+    flat_index = int(torch.argmax(class_scores))
+    class_index = flat_index // class_scores.shape[1]
+    return class_scores.flatten()[flat_index], class_index
 
 
 def make_heatmap(activations: torch.Tensor, gradients: torch.Tensor) -> np.ndarray:
@@ -81,8 +99,9 @@ def save_gradcam_image(
     layer_index: int,
     image_size: int,
     device: str,
-) -> Path:
-    """Save one Grad-CAM heatmap overlay for a YOLO model layer."""
+    class_names: dict[int, str] | None = None,
+) -> tuple[Path, str, float]:
+    """Save one Grad-CAM overlay; return (path, predicted class, confidence)."""
     layers = getattr(model, "model", None)
     if layers is None or not 0 <= layer_index < len(layers):
         raise ValueError(f"Invalid layer index {layer_index}. Choose 0 through {len(layers) - 1}.")
@@ -106,7 +125,7 @@ def save_gradcam_image(
         original_rgb, tensor = load_image_tensor(image_path, image_size, device)
         tensor.requires_grad_(True)
         output = model(tensor)
-        score = choose_score(output)
+        score, class_index = choose_score(output)
         model.zero_grad(set_to_none=True)
         score.backward()
         if not activations or not gradients:
@@ -121,11 +140,14 @@ def save_gradcam_image(
     original_bgr = cv2.cvtColor(original_rgb, cv2.COLOR_RGB2BGR)
     overlay = cv2.addWeighted(original_bgr, 0.55, heatmap_color, 0.45, 0)
     output_dir.mkdir(parents=True, exist_ok=True)
-    
-    class_name = infer_class_name(image_path)
-    output_path = output_dir / f"{image_path.stem}_class_{class_name}_layer{layer_index}_gradcam.jpg"
+    gt_class = infer_class_name(image_path)
+    pred_class = (class_names or {}).get(class_index, str(class_index))
+    confidence = float(score.detach().cpu())
+    label = f"pred: {pred_class} {confidence:.2f} | gt: {gt_class}"
+    cv2.putText(overlay, label, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
+    output_path = output_dir / f"{image_path.stem}_pred_{pred_class}_gt_{gt_class}_layer{layer_index}_gradcam.jpg"
     cv2.imwrite(str(output_path), overlay)
-    return output_path
+    return output_path, pred_class, confidence
 
 
 def list_layers(weights: Path) -> None:
@@ -145,7 +167,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Optional YOLOv8 Grad-CAM heatmap utility.")
     parser.add_argument("--image", type=Path, help="Path to a single image or directory of images.")
     parser.add_argument("--source", type=Path, help="Path to a single image or directory of images (alias for --image).")
-    parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS, help="Path to the model weights file.")
+    parser.add_argument("--weights", type=Path, default=None, help="Model weights (default: best.pt of the run in configs/train.yaml).")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="Directory to save output heatmaps.")
     parser.add_argument("--layer-index", type=int, help="YOLO model layer index to apply Grad-CAM.")
     parser.add_argument("--list-layers", action="store_true", help="List YOLO layers and exit.")
@@ -157,6 +179,8 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     """Run optional Grad-CAM heatmap generation."""
     args = parse_args()
+    if args.weights is None:
+        args.weights = default_weights()
     if args.list_layers:
         list_layers(args.weights.resolve())
         return
@@ -193,6 +217,7 @@ def main() -> None:
     # Load YOLO model once
     print(f"Loading YOLO model weights from: {weights_path}")
     yolo = YOLO(str(weights_path))
+    class_names = {int(k): v for k, v in yolo.names.items()}
     model = yolo.model.to(device).eval()
 
     output_dir = args.output_dir.resolve()
@@ -207,13 +232,14 @@ def main() -> None:
         class_name = infer_class_name(path)
         timestamp = datetime.now().isoformat()
         try:
-            out_path = save_gradcam_image(
+            out_path, pred_class, confidence = save_gradcam_image(
                 model=model,
                 image_path=path,
                 output_dir=output_dir,
                 layer_index=args.layer_index,
                 image_size=args.imgsz,
                 device=device,
+                class_names=class_names,
             )
             print(f"[{i}/{len(image_paths)}] Success: {path.name} -> {out_path.name}")
             
@@ -225,6 +251,8 @@ def main() -> None:
             results.append({
                 "Image_Name": path.name,
                 "Class": class_name,
+                "Predicted_Class": pred_class,
+                "Confidence": f"{confidence:.4f}",
                 "Layer_Index": args.layer_index,
                 "Output_Path": str(rel_path),
                 "Status": "Success",
@@ -236,6 +264,8 @@ def main() -> None:
             results.append({
                 "Image_Name": path.name,
                 "Class": class_name,
+                "Predicted_Class": "",
+                "Confidence": "",
                 "Layer_Index": args.layer_index,
                 "Output_Path": "",
                 "Status": "Failed",
@@ -243,12 +273,20 @@ def main() -> None:
                 "Timestamp": timestamp
             })
 
-    # Write summary CSV
-    print(f"Writing Grad-CAM processing summary to: {summary_path}")
-    fieldnames = ["Image_Name", "Class", "Layer_Index", "Output_Path", "Status", "Error_Message", "Timestamp"]
-    with open(summary_path, mode="w", newline="", encoding="utf-8") as f:
+    # Append to summary CSV (header only when the file is new or uses the old schema)
+    print(f"Appending Grad-CAM processing summary to: {summary_path}")
+    fieldnames = [
+        "Image_Name", "Class", "Predicted_Class", "Confidence", "Layer_Index",
+        "Output_Path", "Status", "Error_Message", "Timestamp",
+    ]
+    header_ok = False
+    if summary_path.exists():
+        with open(summary_path, newline="", encoding="utf-8") as f:
+            header_ok = next(csv.reader(f), []) == fieldnames
+    with open(summary_path, mode="a" if header_ok else "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
+        if not header_ok:
+            writer.writeheader()
         writer.writerows(results)
 
     success_count = sum(1 for r in results if r["Status"] == "Success")
