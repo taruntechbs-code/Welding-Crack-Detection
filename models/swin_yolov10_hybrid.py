@@ -79,7 +79,8 @@ class SwinYOLOv10Hybrid(nn.Module):
         yolo_p3_ch, yolo_p4_ch = self._infer_yolo_p3_p4_channels()
         self.yolo_p3_ch = yolo_p3_ch
         self.yolo_p4_ch = yolo_p4_ch
-        self.criterion = E2EDetectLoss(self.yolo)
+        # Initialized lazily on the active model device because E2EDetectLoss is not an nn.Module.
+        self.criterion: E2EDetectLoss | None = None
 
         # ImageNet normalization buffers for timm Swin-T encoders
         self.register_buffer("im_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
@@ -284,9 +285,31 @@ class SwinYOLOv10Hybrid(nn.Module):
 
         return x
 
+    def _get_criterion(self) -> E2EDetectLoss:
+        """Return E2EDetectLoss bound to the current device of self.yolo."""
+        model_device = next(self.yolo.parameters()).device
+        if self.criterion is None or self.criterion.one2many.device != model_device:
+            self.criterion = E2EDetectLoss(self.yolo)
+        return self.criterion
+
     def compute_loss(self, preds: Any, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute authentic YOLOv10 E2EDetectLoss (one2many + one2one)."""
-        return self.criterion(preds, batch)
+        """Compute authentic YOLOv10 E2EDetectLoss in FP32 on the active model device."""
+        criterion = self._get_criterion()
+        model_device = next(self.yolo.parameters()).device
+
+        def _to_fp32(obj: Any) -> Any:
+            if torch.is_tensor(obj):
+                return obj.float()
+            if isinstance(obj, list):
+                return [_to_fp32(item) for item in obj]
+            if isinstance(obj, tuple):
+                return tuple(_to_fp32(item) for item in obj)
+            if isinstance(obj, dict):
+                return {k: _to_fp32(v) for k, v in obj.items()}
+            return obj
+
+        with torch.amp.autocast(device_type=model_device.type, enabled=False):
+            return criterion(_to_fp32(preds), batch)
 
     def _active_swin_encoders(self) -> list[tuple[str, nn.Module]]:
         encoders: list[tuple[str, nn.Module]] = []
