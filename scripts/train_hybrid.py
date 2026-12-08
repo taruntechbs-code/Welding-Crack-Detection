@@ -174,6 +174,7 @@ class DualStreamWeldDataset(Dataset):
         img_size: int = 640,
         augment: bool = False,
         mosaic_prob: float = 0.5,
+        cache_ram: bool = True,
     ) -> None:
         if not 0 <= max_stage <= 5:
             raise ValueError(f"max_stage must be in [0, 5], got {max_stage}")
@@ -186,6 +187,8 @@ class DualStreamWeldDataset(Dataset):
         self.img_size = img_size
         self.augment = augment
         self.mosaic_prob = mosaic_prob if augment else 0.0
+        self.cache_ram = bool(cache_ram and len(records) <= 1000)
+        self._ram_cache: list[tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray]] | None = None
 
         self.spatial_aug = A.Compose(
             [
@@ -209,10 +212,23 @@ class DualStreamWeldDataset(Dataset):
             additional_targets={"image_b": "image"},
         )
 
+        if self.cache_ram and self.records:
+            self._build_ram_cache()
+
+    def _build_ram_cache(self) -> None:
+        """Preload and pre-letterbox all samples into RAM once to eliminate per-epoch disk/resize overhead."""
+        cached: list[tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray]] = []
+        for idx in range(len(self.records)):
+            raw_a, raw_b, cls_ids, boxes = self._load_sample_from_disk(idx)
+            lb_a, lb_b, lb_boxes = letterbox_pair(raw_a, raw_b, boxes, target_size=self.img_size)
+            # Store single buffer when max_stage < 5 (Stream B duplicates Stream A) to halve RAM usage
+            cached.append((lb_a, lb_b if self.max_stage == 5 else None, cls_ids, lb_boxes))
+        self._ram_cache = cached
+
     def __len__(self) -> int:
         return len(self.records)
 
-    def _load_sample(self, idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _load_sample_from_disk(self, idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         rec = self.records[idx]
         png_rel = Path(rec["image"]).with_suffix(".png")
         path_a = self.stream_a_dir / png_rel
@@ -226,6 +242,12 @@ class DualStreamWeldDataset(Dataset):
                 raise FileNotFoundError(f"Unable to read preprocessed PNG(s): {path_a}, {path_b}")
             img_a = cv2.cvtColor(bgr_a, cv2.COLOR_BGR2RGB)
             img_b = cv2.cvtColor(bgr_b, cv2.COLOR_BGR2RGB)
+        elif self.max_stage == 4 and path_a.is_file():
+            bgr_a = cv2.imread(str(path_a), cv2.IMREAD_COLOR)
+            if bgr_a is None:
+                raise FileNotFoundError(f"Unable to read preprocessed PNG: {path_a}")
+            img_a = cv2.cvtColor(bgr_a, cv2.COLOR_BGR2RGB)
+            img_b = img_a.copy()
         else:
             raw_path = self.raw_data_dir / rec["image"]
             if not raw_path.is_file():
@@ -247,6 +269,16 @@ class DualStreamWeldDataset(Dataset):
         cls_ids, boxes = read_yolo_labels(lbl_path)
         return img_a, img_b, cls_ids, boxes
 
+    def _get_letterboxed(self, idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return pre-letterboxed (640x640) dual-stream arrays and normalized YOLO boxes."""
+        if self._ram_cache is not None:
+            lb_a, lb_b_opt, cls_ids, lb_boxes = self._ram_cache[idx]
+            lb_b = lb_a.copy() if lb_b_opt is None else lb_b_opt.copy()
+            return lb_a.copy(), lb_b, cls_ids.copy(), lb_boxes.copy()
+        raw_a, raw_b, cls_ids, boxes = self._load_sample_from_disk(idx)
+        lb_a, lb_b, lb_boxes = letterbox_pair(raw_a, raw_b, boxes, target_size=self.img_size)
+        return lb_a, lb_b, cls_ids, lb_boxes
+
     def _load_mosaic4(self, idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """4-image synchronized mosaic over Stream A and Stream B."""
         s = self.img_size
@@ -266,9 +298,8 @@ class DualStreamWeldDataset(Dataset):
             (xc, yc, s, s),
         ]
         for tile_idx, (x1, y1, x2, y2) in zip(indices, placements):
-            img_a, img_b, cls_ids, boxes = self._load_sample(tile_idx)
+            lb_a, lb_b, cls_ids, lb_boxes = self._get_letterboxed(tile_idx)
             tw, th = x2 - x1, y2 - y1
-            lb_a, lb_b, lb_boxes = letterbox_pair(img_a, img_b, boxes, target_size=s)
             crop_a = cv2.resize(lb_a, (tw, th), interpolation=cv2.INTER_LINEAR)
             crop_b = cv2.resize(lb_b, (tw, th), interpolation=cv2.INTER_LINEAR)
             mosaic_a[y1:y2, x1:x2] = crop_a
@@ -293,8 +324,7 @@ class DualStreamWeldDataset(Dataset):
         if self.augment and random.random() < self.mosaic_prob and len(self.records) >= 4:
             img_a, img_b, cls_ids, boxes = self._load_mosaic4(idx)
         else:
-            raw_a, raw_b, cls_ids, boxes = self._load_sample(idx)
-            img_a, img_b, boxes = letterbox_pair(raw_a, raw_b, boxes, target_size=self.img_size)
+            img_a, img_b, cls_ids, boxes = self._get_letterboxed(idx)
 
         if self.augment and len(boxes) > 0:
             transformed = self.spatial_aug(
@@ -710,23 +740,26 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     label_dir = resolve_project_path(args.label_dir).resolve()
     raw_data_dir = resolve_project_path(args.raw_data_dir).resolve()
 
+    cache_ram = getattr(args, "cache_ram", True)
     train_ds = DualStreamWeldDataset(
         fold_data["train"], stream_a_dir, stream_b_dir, label_dir,
         raw_data_dir=raw_data_dir, max_stage=args.max_stage,
-        img_size=args.imgsz, augment=True, mosaic_prob=args.mosaic,
+        img_size=args.imgsz, augment=True, mosaic_prob=args.mosaic, cache_ram=cache_ram,
     )
     val_ds = DualStreamWeldDataset(
         fold_data["val"], stream_a_dir, stream_b_dir, label_dir,
         raw_data_dir=raw_data_dir, max_stage=args.max_stage,
-        img_size=args.imgsz, augment=False, mosaic_prob=0.0,
+        img_size=args.imgsz, augment=False, mosaic_prob=0.0, cache_ram=cache_ram,
     )
     test_ds = DualStreamWeldDataset(
         fold_data["test"], stream_a_dir, stream_b_dir, label_dir,
         raw_data_dir=raw_data_dir, max_stage=args.max_stage,
-        img_size=args.imgsz, augment=False, mosaic_prob=0.0,
+        img_size=args.imgsz, augment=False, mosaic_prob=0.0, cache_ram=False,
     )
 
-    num_workers = 0 if device.type == "mps" else args.workers
+    num_workers = args.workers if device.type == "cuda" else 0
+    LOGGER.info("Dataset ready | train=%d val=%d test=%d | cache_ram=%s | workers=%d",
+                len(train_ds), len(val_ds), len(test_ds), cache_ram, num_workers)
     train_loader = DataLoader(
         train_ds, batch_size=args.batch, shuffle=True, num_workers=num_workers,
         pin_memory=(device.type == "cuda"), collate_fn=dual_stream_collate_fn,
@@ -893,6 +926,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mosaic", type=float, default=0.5)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--cache-ram", action="store_true", dest="cache_ram", default=True)
+    parser.add_argument("--no-cache-ram", action="store_false", dest="cache_ram")
     parser.add_argument("--no-pretrained", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="Verify shapes, loss, gradients, and GFLOPs on synthetic inputs.")
     return parser.parse_args()
