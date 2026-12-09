@@ -42,6 +42,7 @@ from scripts.train_hybrid import (  # noqa: E402
     DEFAULT_RAW_DATA_DIR,
     DEFAULT_STREAM_A_DIR,
     DEFAULT_STREAM_B_DIR,
+    decode_yolov10_predictions,
     letterbox_pair,
     read_yolo_labels,
     resolve_project_path,
@@ -131,11 +132,14 @@ def compute_fused_p4_gradcam(
         model.eval()
         model.zero_grad(set_to_none=True)
         out = model(t_a, t_b)
-        dets_640 = out[0][0].detach().cpu().numpy()  # (300, 6)
-        o2m_feats = out[1]["one2many"]  # [P3, P4, P5] non-detached branch
+        valid_preds = decode_yolov10_predictions(out, nc=5, conf_thresh=0.25)[0].detach().cpu().numpy().copy()
+        o2m = out[1]["one2many"]  # non-detached branch (dict in >=8.4 or list [P3,P4,P5] in 8.2)
 
         # Backprop from peak one2many logit for target_class (keeps graph intact to Swin A/B)
-        score = torch.stack([feat[0, 64 + target_class].max() for feat in o2m_feats]).max()
+        if isinstance(o2m, dict) and "scores" in o2m:
+            score = o2m["scores"][0, target_class].max()
+        else:
+            score = torch.stack([feat[0, 64 + target_class].max() for feat in o2m]).max()
         score.backward()
 
         if not acts or not grads:
@@ -167,7 +171,6 @@ def compute_fused_p4_gradcam(
 
     cam_native = inverse_letterbox_heatmap(cam_40, orig_h, orig_w, target_size=img_size)
     # Map predicted boxes above 0.25 back to native coordinates
-    valid_preds = dets_640[dets_640[:, 4] >= 0.25].copy()
     if len(valid_preds) > 0:
         valid_preds[:, :4] = inverse_letterbox_boxes(valid_preds[:, :4], orig_h, orig_w, target_size=img_size)
     return cam_native, valid_preds, swin_info

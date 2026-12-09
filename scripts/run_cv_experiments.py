@@ -137,6 +137,8 @@ def make_train_args(base_args: argparse.Namespace, spec: ExperimentSpec, fold_id
         weight_decay=base_args.weight_decay,
         patience=base_args.patience,
         mosaic=base_args.mosaic,
+        use_train_offline_aug=getattr(base_args, "use_train_offline_aug", False),
+        aug_target_per_class=getattr(base_args, "aug_target_per_class", 0),
         device=base_args.device,
         seed=base_args.seed,
         no_pretrained=base_args.no_pretrained,
@@ -431,8 +433,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs-p2", type=int, default=35)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=5e-2)
-    parser.add_argument("--patience", type=int, default=10)
+    parser.add_argument("--patience", type=int, default=25)
     parser.add_argument("--mosaic", type=float, default=0.5)
+    parser.add_argument("--use-train-offline-aug", action="store_true")
+    parser.add_argument("--aug-target-per-class", type=int, default=0)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")

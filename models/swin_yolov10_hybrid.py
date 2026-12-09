@@ -97,8 +97,13 @@ class SwinYOLOv10Hybrid(nn.Module):
         self.dpgwa_b_p4: DPGWA | None = None
         self.fusion_p3: nn.Module | None = None
         self.fusion_p4: nn.Module | None = None
+        self.res_scale_p3: nn.Parameter | None = None
+        self.res_scale_p4: nn.Parameter | None = None
 
         if stream_mode != "yolo_only":
+            # Gentle 0.1 initial residual scale preserves COCO-pretrained YOLOv10 neck/head at Epoch 1
+            self.res_scale_p3 = nn.Parameter(torch.tensor(0.1))
+            self.res_scale_p4 = nn.Parameter(torch.tensor(0.1))
             self._build_swin_and_fusion_modules(
                 swin_model_name=swin_model_name,
                 img_size=img_size,
@@ -261,9 +266,10 @@ class SwinYOLOv10Hybrid(nn.Module):
 
         # Inject Swin + DPGWA + Cross-Attention residuals into P3 (layer 4) and P4 (layer 6); P5 unchanged
         if self.stream_mode != "yolo_only":
+            assert self.res_scale_p3 is not None and self.res_scale_p4 is not None
             delta_p3, delta_p4 = self._compute_fusion_deltas(img_a, img_b)
-            cache[self.P3_LAYER_IDX] = cache[self.P3_LAYER_IDX] + delta_p3
-            cache[self.P4_LAYER_IDX] = self.fused_p4(cache[self.P4_LAYER_IDX] + delta_p4)
+            cache[self.P3_LAYER_IDX] = cache[self.P3_LAYER_IDX] + self.res_scale_p3 * delta_p3
+            cache[self.P4_LAYER_IDX] = self.fused_p4(cache[self.P4_LAYER_IDX] + self.res_scale_p4 * delta_p4)
         else:
             cache[self.P4_LAYER_IDX] = self.fused_p4(cache[self.P4_LAYER_IDX])
 

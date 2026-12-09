@@ -187,7 +187,7 @@ class DualStreamWeldDataset(Dataset):
         self.img_size = img_size
         self.augment = augment
         self.mosaic_prob = mosaic_prob if augment else 0.0
-        self.cache_ram = bool(cache_ram and len(records) <= 1000)
+        self.cache_ram = bool(cache_ram and len(records) <= 1500)
         self._ram_cache: list[tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray]] | None = None
 
         self.spatial_aug = A.Compose(
@@ -230,6 +230,19 @@ class DualStreamWeldDataset(Dataset):
 
     def _load_sample_from_disk(self, idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         rec = self.records[idx]
+        if "stream_a_path" in rec and "label_path" in rec:
+            path_a = Path(rec["stream_a_path"])
+            path_b = Path(rec.get("stream_b_path", rec["stream_a_path"]))
+            lbl_path = Path(rec["label_path"])
+            bgr_a = cv2.imread(str(path_a), cv2.IMREAD_COLOR)
+            bgr_b = cv2.imread(str(path_b), cv2.IMREAD_COLOR) if self.max_stage == 5 else bgr_a
+            if bgr_a is None or bgr_b is None:
+                raise FileNotFoundError(f"Unable to read offline-aug PNG(s): {path_a}, {path_b}")
+            img_a = cv2.cvtColor(bgr_a, cv2.COLOR_BGR2RGB)
+            img_b = cv2.cvtColor(bgr_b, cv2.COLOR_BGR2RGB) if self.max_stage == 5 else img_a.copy()
+            cls_ids, boxes = read_yolo_labels(lbl_path)
+            return img_a, img_b, cls_ids, boxes
+
         png_rel = Path(rec["image"]).with_suffix(".png")
         path_a = self.stream_a_dir / png_rel
         path_b = self.stream_b_dir / png_rel
@@ -595,22 +608,26 @@ def train_one_epoch(
     scaler: torch.amp.GradScaler | None,
     device: torch.device,
     use_amp: bool,
-) -> float:
-    """Run one training epoch and return mean scalar loss."""
+) -> tuple[float, dict[str, float]]:
+    """Run one training epoch and return per-image mean loss and component averages."""
     model.train()
     total_loss = 0.0
+    comp_sums: dict[str, float] = {"box_loss": 0.0, "cls_loss": 0.0, "dfl_loss": 0.0}
     steps = 0
 
     for img_a, img_b, targets in loader:
         img_a = img_a.to(device, non_blocking=True)
         img_b = img_b.to(device, non_blocking=True)
         batch_dev = {k: v.to(device, non_blocking=True) for k, v in targets.items()}
+        bsz = max(1, int(img_a.shape[0]))
 
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, enabled=use_amp):
             preds = model(img_a, img_b)
-            loss_vec, _ = model.compute_loss(preds, batch_dev)
-            loss = loss_vec.sum()
+            loss_vec, loss_items = model.compute_loss(preds, batch_dev)
+            # E2EDetectLoss multiplies each head loss by batch_size; divide by bsz for
+            # batch-size-invariant AdamW updates and gradient clipping.
+            loss = loss_vec.sum() / bsz
 
         if scaler is not None and use_amp:
             scaler.scale(loss).backward()
@@ -624,9 +641,182 @@ def train_one_epoch(
             optimizer.step()
 
         total_loss += float(loss.detach().cpu())
+        for key in comp_sums:
+            if key in loss_items:
+                comp_sums[key] += float(loss_items[key].detach().cpu())
         steps += 1
 
-    return total_loss / max(1, steps)
+    denom = max(1, steps)
+    return total_loss / denom, {k: v / denom for k, v in comp_sums.items()}
+
+
+def build_warmup_cosine_scheduler(
+    optimizer: torch.optim.Optimizer,
+    total_epochs: int,
+    warmup_epochs: int,
+    min_lr_ratio: float = 0.01,
+) -> torch.optim.lr_scheduler.LRScheduler:
+    """Create a linear-warmup + cosine-annealing scheduler to prevent Phase 2 AdamW spikes."""
+    total = max(1, total_epochs)
+    warmup = min(max(0, warmup_epochs), max(0, total - 1))
+    min_lr = min(g["lr"] for g in optimizer.param_groups) * min_lr_ratio
+    if warmup <= 0:
+        return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total, eta_min=min_lr)
+
+    warmup_sched = torch.optim.lr_scheduler.LinearLR(
+        optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup
+    )
+    cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, total - warmup), eta_min=min_lr
+    )
+    return torch.optim.lr_scheduler.SequentialLR(
+        optimizer, schedulers=[warmup_sched, cosine_sched], milestones=[warmup]
+    )
+
+
+def build_train_only_offline_aug(
+    train_records: list[dict[str, Any]],
+    val_records: list[dict[str, Any]],
+    test_records: list[dict[str, Any]],
+    stream_a_dir: Path,
+    stream_b_dir: Path,
+    label_dir: Path,
+    raw_data_dir: Path,
+    max_stage: int,
+    out_dir: Path,
+    seed: int,
+    target_per_class: int = 0,
+) -> list[dict[str, Any]]:
+    """Create leakage-free class-balanced offline augmentations strictly from train_records."""
+    val_test_ids = {r.get("md5") for r in val_records + test_records} | {
+        r["image"] for r in val_records + test_records
+    }
+    for r in train_records:
+        if r.get("md5") in val_test_ids or r["image"] in val_test_ids:
+            raise AssertionError(f"Leakage detected before offline augmentation: {r['image']}")
+
+    class_to_records: dict[int, list[dict[str, Any]]] = {cid: [] for cid in CLASS_NAMES}
+    for rec in train_records:
+        for cid in rec.get("classes", []):
+            if cid in class_to_records:
+                class_to_records[cid].append(rec)
+
+    counts = {cid: len(recs) for cid, recs in class_to_records.items()}
+    goal = target_per_class if target_per_class > 0 else max(counts.values(), default=0)
+    if goal <= 0:
+        return list(train_records)
+
+    aug_root = out_dir / "offline_aug_train"
+    aug_a_dir = aug_root / "stream_a"
+    aug_b_dir = aug_root / "stream_b"
+    aug_lbl_dir = aug_root / "labels"
+    aug_a_dir.mkdir(parents=True, exist_ok=True)
+    aug_b_dir.mkdir(parents=True, exist_ok=True)
+    aug_lbl_dir.mkdir(parents=True, exist_ok=True)
+
+    aug_pipe = A.Compose(
+        [
+            A.HorizontalFlip(p=0.5),
+            A.VerticalFlip(p=0.3),
+            A.Affine(
+                scale=(0.88, 1.12),
+                translate_percent=(-0.06, 0.06),
+                rotate=(-12, 12),
+                border_mode=cv2.BORDER_CONSTANT,
+                fill=114,
+                p=0.85,
+            ),
+            A.RandomBrightnessContrast(brightness_limit=0.12, contrast_limit=0.12, p=0.5),
+        ],
+        bbox_params=A.BboxParams(
+            format="yolo",
+            label_fields=["class_labels"],
+            min_visibility=0.3,
+            clip=True,
+        ),
+        additional_targets={"image_b": "image"},
+        seed=seed,
+    )
+
+    rng = random.Random(seed)
+    augmented_records = list(train_records)
+    added_per_class: dict[int, int] = {cid: 0 for cid in CLASS_NAMES}
+
+    def _load_base(rec: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        png_rel = Path(rec["image"]).with_suffix(".png")
+        pa, pb = stream_a_dir / png_rel, stream_b_dir / png_rel
+        if max_stage == 5 and pa.is_file() and pb.is_file():
+            img_a = cv2.cvtColor(cv2.imread(str(pa), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+            img_b = cv2.cvtColor(cv2.imread(str(pb), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+        elif max_stage == 4 and pa.is_file():
+            img_a = cv2.cvtColor(cv2.imread(str(pa), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+            img_b = img_a.copy()
+        else:
+            gray, _ = load_grayscale_image(raw_data_dir / rec["image"])
+            res = preprocess_radiograph(gray, max_stage=max_stage)
+            if max_stage == 5:
+                assert res["stream_a"] is not None and res["stream_b"] is not None
+                img_a = cv2.cvtColor(res["stream_a"], cv2.COLOR_GRAY2RGB)
+                img_b = cv2.cvtColor(res["stream_b"], cv2.COLOR_GRAY2RGB)
+            else:
+                assert res["output"] is not None
+                img_a = cv2.cvtColor(res["output"], cv2.COLOR_GRAY2RGB)
+                img_b = img_a.copy()
+        cids, boxes = read_yolo_labels(label_dir / rec["label"])
+        return img_a, img_b, cids, boxes
+
+    aug_idx = 0
+    for cid in sorted(CLASS_NAMES):
+        pool = class_to_records[cid]
+        needed = max(0, goal - len(pool))
+        if not pool or needed == 0:
+            continue
+        for copy_i in range(needed):
+            src_rec = pool[copy_i % len(pool)]
+            img_a, img_b, cids, boxes = _load_base(src_rec)
+            if len(boxes) == 0:
+                continue
+            transformed = aug_pipe(
+                image=img_a,
+                image_b=img_b,
+                bboxes=boxes.tolist(),
+                class_labels=cids.tolist(),
+            )
+            if not transformed["bboxes"]:
+                continue
+            aug_idx += 1
+            stem = f"aug_c{cid}_{aug_idx:04d}_{Path(src_rec['image']).stem}"
+            out_a = aug_a_dir / f"{stem}.png"
+            out_b = aug_b_dir / f"{stem}.png"
+            out_lbl = aug_lbl_dir / f"{stem}.txt"
+            cv2.imwrite(str(out_a), cv2.cvtColor(transformed["image"], cv2.COLOR_RGB2BGR))
+            if max_stage == 5:
+                cv2.imwrite(str(out_b), cv2.cvtColor(transformed["image_b"], cv2.COLOR_RGB2BGR))
+            lbl_lines = [
+                f"{int(c)} {b[0]:.6f} {b[1]:.6f} {b[2]:.6f} {b[3]:.6f}"
+                for c, b in zip(transformed["class_labels"], transformed["bboxes"])
+            ]
+            out_lbl.write_text("\n".join(lbl_lines) + "\n", encoding="utf-8")
+            augmented_records.append(
+                {
+                    "image": f"offline_aug/{stem}.png",
+                    "label": f"offline_aug/{stem}.txt",
+                    "md5": f"offline_aug_{aug_idx}",
+                    "classes": sorted({int(c) for c in transformed["class_labels"]}),
+                    "num_boxes": len(lbl_lines),
+                    "stream_a_path": str(out_a),
+                    "stream_b_path": str(out_b if max_stage == 5 else out_a),
+                    "label_path": str(out_lbl),
+                }
+            )
+            added_per_class[cid] += 1
+            rng.random()
+
+    LOGGER.info(
+        "Train-only offline aug complete (target/class=%d): orig_counts=%s | added=%s | total_train=%d (0 val/test leakage)",
+        goal, counts, added_per_class, len(augmented_records),
+    )
+    return augmented_records
 
 
 def count_params_m(module: nn.Module, trainable_only: bool = False) -> float:
@@ -793,9 +983,28 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     label_dir = resolve_project_path(args.label_dir).resolve()
     raw_data_dir = resolve_project_path(args.raw_data_dir).resolve()
 
+    run_dir = resolve_project_path(args.output_dir) / f"{args.run_name}_fold{args.fold}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    train_records = fold_data["train"]
+    if getattr(args, "use_train_offline_aug", False):
+        train_records = build_train_only_offline_aug(
+            train_records=fold_data["train"],
+            val_records=fold_data["val"],
+            test_records=fold_data["test"],
+            stream_a_dir=stream_a_dir,
+            stream_b_dir=stream_b_dir,
+            label_dir=label_dir,
+            raw_data_dir=raw_data_dir,
+            max_stage=args.max_stage,
+            out_dir=run_dir,
+            seed=args.seed + args.fold,
+            target_per_class=int(getattr(args, "aug_target_per_class", 0)),
+        )
+
     cache_ram = getattr(args, "cache_ram", True)
     train_ds = DualStreamWeldDataset(
-        fold_data["train"], stream_a_dir, stream_b_dir, label_dir,
+        train_records, stream_a_dir, stream_b_dir, label_dir,
         raw_data_dir=raw_data_dir, max_stage=args.max_stage,
         img_size=args.imgsz, augment=True, mosaic_prob=args.mosaic, cache_ram=cache_ram,
     )
@@ -839,8 +1048,6 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         pretrained_swin=not args.no_pretrained,
     ).to(device)
 
-    run_dir = resolve_project_path(args.output_dir) / f"{args.run_name}_fold{args.fold}"
-    run_dir.mkdir(parents=True, exist_ok=True)
     scaler = torch.amp.GradScaler("cuda") if (device.type == "cuda" and use_amp) else None
 
     total_params_m = count_params_m(model, trainable_only=False)
@@ -856,18 +1063,28 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 args.epochs_p1, args.max_stage, p1_params_m, device, use_amp)
 
     opt_p1 = torch.optim.AdamW(model.parameter_groups(args.lr, args.lr, args.weight_decay))
-    sched_p1 = torch.optim.lr_scheduler.CosineAnnealingLR(
-        opt_p1, T_max=max(1, args.epochs_p1), eta_min=args.lr * 0.01
+    sched_p1 = build_warmup_cosine_scheduler(
+        opt_p1, total_epochs=args.epochs_p1, warmup_epochs=min(2, max(0, args.epochs_p1 - 1)), min_lr_ratio=0.01
     )
 
     for epoch in range(1, args.epochs_p1 + 1):
-        loss = train_one_epoch(model, train_loader, opt_p1, scaler, device, use_amp)
+        loss, loss_comps = train_one_epoch(model, train_loader, opt_p1, scaler, device, use_amp)
         sched_p1.step()
         metrics = evaluate_validation_map(model, val_loader, device, args.imgsz)
-        row = {"phase": 1, "epoch": epoch, "train_loss": round(loss, 4), **metrics}
+        row = {
+            "phase": 1,
+            "epoch": epoch,
+            "train_loss": round(loss, 4),
+            "box_loss": round(loss_comps["box_loss"], 4),
+            "cls_loss": round(loss_comps["cls_loss"], 4),
+            "dfl_loss": round(loss_comps["dfl_loss"], 4),
+            **metrics,
+        }
         history.append(row)
-        LOGGER.info("[P1 %d/%d] loss=%.4f | val mAP50=%.4f | mAP50-95=%.4f",
-                    epoch, args.epochs_p1, loss, metrics["mAP50"], metrics["mAP50_95"])
+        LOGGER.info("[P1 %d/%d] loss=%.4f (box=%.3f cls=%.3f dfl=%.3f) | val mAP50=%.4f | mAP50-95=%.4f",
+                    epoch, args.epochs_p1, loss,
+                    loss_comps["box_loss"], loss_comps["cls_loss"], loss_comps["dfl_loss"],
+                    metrics["mAP50"], metrics["mAP50_95"])
         if metrics["mAP50"] > best_map50:
             best_map50 = metrics["mAP50"]
             best_epoch = epoch
@@ -876,8 +1093,12 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     # --- Phase 2: Unfreeze last 4 Swin blocks at 10x lower LR ---
     unfrozen_blocks = model.unfreeze_last_swin_blocks(num_blocks=4)
     p2_params_m = count_params_m(model, trainable_only=True)
-    LOGGER.info("Phase 2 (%d epochs): unfrozen last 4 Swin blocks=%s | trainable=%.3fM",
-                args.epochs_p2, unfrozen_blocks, p2_params_m)
+    p2_groups = model.parameter_groups(args.lr, args.lr * 0.1, args.weight_decay)
+    LOGGER.info(
+        "Phase 2 (%d epochs): unfrozen last 4 Swin blocks=%s | trainable=%.3fM | group_lrs=%s",
+        args.epochs_p2, unfrozen_blocks, p2_params_m,
+        {g["name"]: g["lr"] for g in p2_groups},
+    )
 
     config_summary = {
         **{k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
@@ -888,24 +1109,35 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "phase1_trainable_M": p1_params_m,
         "phase2_trainable_M": p2_params_m,
         "unfrozen_swin_blocks": unfrozen_blocks,
+        "phase2_group_lrs": {g["name"]: g["lr"] for g in p2_groups},
     }
     (run_dir / "config.json").write_text(json.dumps(config_summary, indent=2), encoding="utf-8")
 
-    opt_p2 = torch.optim.AdamW(model.parameter_groups(args.lr, args.lr * 0.1, args.weight_decay))
-    sched_p2 = torch.optim.lr_scheduler.CosineAnnealingLR(
-        opt_p2, T_max=max(1, args.epochs_p2), eta_min=args.lr * 0.001
+    opt_p2 = torch.optim.AdamW(p2_groups)
+    sched_p2 = build_warmup_cosine_scheduler(
+        opt_p2, total_epochs=args.epochs_p2, warmup_epochs=min(3, max(0, args.epochs_p2 - 1)), min_lr_ratio=0.01
     )
 
     no_improve = 0
     for epoch in range(1, args.epochs_p2 + 1):
-        loss = train_one_epoch(model, train_loader, opt_p2, scaler, device, use_amp)
+        loss, loss_comps = train_one_epoch(model, train_loader, opt_p2, scaler, device, use_amp)
         sched_p2.step()
         metrics = evaluate_validation_map(model, val_loader, device, args.imgsz)
         global_epoch = args.epochs_p1 + epoch
-        row = {"phase": 2, "epoch": global_epoch, "train_loss": round(loss, 4), **metrics}
+        row = {
+            "phase": 2,
+            "epoch": global_epoch,
+            "train_loss": round(loss, 4),
+            "box_loss": round(loss_comps["box_loss"], 4),
+            "cls_loss": round(loss_comps["cls_loss"], 4),
+            "dfl_loss": round(loss_comps["dfl_loss"], 4),
+            **metrics,
+        }
         history.append(row)
-        LOGGER.info("[P2 %d/%d] loss=%.4f | val mAP50=%.4f | mAP50-95=%.4f",
-                    epoch, args.epochs_p2, loss, metrics["mAP50"], metrics["mAP50_95"])
+        LOGGER.info("[P2 %d/%d] loss=%.4f (box=%.3f cls=%.3f dfl=%.3f) | val mAP50=%.4f | mAP50-95=%.4f",
+                    epoch, args.epochs_p2, loss,
+                    loss_comps["box_loss"], loss_comps["cls_loss"], loss_comps["dfl_loss"],
+                    metrics["mAP50"], metrics["mAP50_95"])
         if metrics["mAP50"] > best_map50:
             best_map50 = metrics["mAP50"]
             best_epoch = global_epoch
@@ -987,8 +1219,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs-p2", type=int, default=35)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=5e-2)
-    parser.add_argument("--patience", type=int, default=10)
+    parser.add_argument("--patience", type=int, default=25)
     parser.add_argument("--mosaic", type=float, default=0.5)
+    parser.add_argument(
+        "--use-train-offline-aug",
+        action="store_true",
+        help="Generate leakage-free class-balanced offline augmentations strictly from each fold's train split.",
+    )
+    parser.add_argument(
+        "--aug-target-per-class",
+        type=int,
+        default=0,
+        help="Target train images per class when --use-train-offline-aug is set (0 = match majority class).",
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cache-ram", action="store_true", dest="cache_ram", default=True)

@@ -28,7 +28,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from models.swin_yolov10_hybrid import SwinYOLOv10Hybrid  # noqa: E402
 from scripts.preprocess_dataset import IMAGE_EXTENSIONS, load_grayscale_image, make_synthetic_weld_radiograph, preprocess_radiograph  # noqa: E402
-from scripts.train_hybrid import letterbox_pair, read_yolo_labels, resolve_project_path, select_device_and_amp, yolo_to_xyxy  # noqa: E402
+from scripts.train_hybrid import decode_yolov10_predictions, letterbox_pair, read_yolo_labels, resolve_project_path, select_device_and_amp, yolo_to_xyxy  # noqa: E402
 
 
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "outputs" / "phase5"
@@ -168,8 +168,8 @@ def run_gdxray_evaluation(
             t_a = torch.from_numpy(np.ascontiguousarray(lb_a)).permute(2, 0, 1).float().div_(255.0).unsqueeze(0).to(device)
             t_b = torch.from_numpy(np.ascontiguousarray(lb_b)).permute(2, 0, 1).float().div_(255.0).unsqueeze(0).to(device)
             p_out = proposed_model(t_a, t_b)
-            p_det = (p_out[0] if isinstance(p_out, tuple) else p_out)[0].cpu().numpy()
-            prop_preds.append(p_det[p_det[:, 4] >= conf_thresh].astype(np.float32))
+            p_det = decode_yolov10_predictions(p_out, nc=5, conf_thresh=conf_thresh)[0].cpu().numpy()
+            prop_preds.append(p_det.astype(np.float32))
 
             if use_ultralytics_api:
                 b_res = baseline_yolo.predict(
@@ -190,8 +190,8 @@ def run_gdxray_evaluation(
             else:
                 t_raw = torch.from_numpy(np.ascontiguousarray(lb_raw)).permute(2, 0, 1).float().div_(255.0).unsqueeze(0).to(device)
                 b_out = baseline_yolo(t_raw)
-                b_det = (b_out[0] if isinstance(b_out, tuple) else b_out)[0].cpu().numpy()
-                base_preds.append(b_det[b_det[:, 4] >= conf_thresh].astype(np.float32))
+                b_det = decode_yolov10_predictions(b_out, nc=5, conf_thresh=conf_thresh)[0].cpu().numpy()
+                base_preds.append(b_det.astype(np.float32))
 
     prop_map50 = compute_class_agnostic_map50(prop_preds, gt_boxes_list)
     base_map50 = compute_class_agnostic_map50(base_preds, gt_boxes_list)
