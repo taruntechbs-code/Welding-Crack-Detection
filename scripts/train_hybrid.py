@@ -391,6 +391,60 @@ def yolo_to_xyxy(boxes: torch.Tensor, img_size: int) -> torch.Tensor:
     return xyxy
 
 
+def decode_yolov10_predictions(
+    preds: Any,
+    nc: int = 5,
+    max_det: int = 300,
+    conf_thresh: float = 0.001,
+) -> list[torch.Tensor]:
+    """Decode YOLOv10 eval outputs into per-image ``(K, 6)`` ``[x1, y1, x2, y2, conf, cls]`` tensors.
+
+    Supports both end-to-end ``(B, M, 6)`` outputs and raw ``(B, 4 + nc, N)``
+    (e.g. ``(B, 9, 8400)``) anchor predictions.
+    """
+    det = preds[0] if isinstance(preds, (tuple, list)) else preds
+    if not torch.is_tensor(det) or det.ndim != 3:
+        raise TypeError(f"Expected 3D detection tensor from model eval(), got {type(det)} with shape {getattr(det, 'shape', None)}.")
+
+    det = det.float()
+    if det.shape[-1] == 6:
+        return [det[b][det[b, :, 4] >= conf_thresh] for b in range(det.shape[0])]
+
+    if det.shape[1] != 4 + nc:
+        raise ValueError(f"Expected (B, {4 + nc}, N) or (B, M, 6) predictions, got shape {tuple(det.shape)}.")
+
+    det = det.transpose(1, 2)  # (B, N, 4 + nc)
+    xc, yc, w, h = det[..., 0], det[..., 1], det[..., 2], det[..., 3]
+    half_w, half_h = w * 0.5, h * 0.5
+    boxes_xyxy = torch.stack((xc - half_w, yc - half_h, xc + half_w, yc + half_h), dim=-1)
+
+    scores = det[..., 4 : 4 + nc]
+    if scores.numel() > 0 and (scores.max() > 1.0 or scores.min() < 0.0):
+        scores = scores.sigmoid()
+
+    decoded: list[torch.Tensor] = []
+    for b in range(det.shape[0]):
+        flat_scores = scores[b].reshape(-1)
+        k = min(max_det, flat_scores.numel())
+        if k == 0:
+            decoded.append(torch.zeros((0, 6), device=det.device, dtype=det.dtype))
+            continue
+        top_scores, top_idx = torch.topk(flat_scores, k=k)
+        keep = top_scores >= conf_thresh
+        top_scores = top_scores[keep]
+        top_idx = top_idx[keep]
+        box_idx = torch.div(top_idx, nc, rounding_mode="floor")
+        cls_idx = top_idx % nc
+        selected_boxes = boxes_xyxy[b, box_idx]
+        decoded.append(
+            torch.cat(
+                (selected_boxes, top_scores.unsqueeze(-1), cls_idx.to(det.dtype).unsqueeze(-1)),
+                dim=-1,
+            )
+        )
+    return decoded
+
+
 @torch.no_grad()
 def evaluate_detection_metrics(
     model: SwinYOLOv10Hybrid,
@@ -412,7 +466,7 @@ def evaluate_detection_metrics(
         img_a = img_a.to(device, non_blocking=True)
         img_b = img_b.to(device, non_blocking=True)
         preds = model(img_a, img_b)
-        detections = preds[0] if isinstance(preds, tuple) else preds  # (B, 300, 6): [x1,y1,x2,y2,conf,cls]
+        detections = decode_yolov10_predictions(preds, nc=len(CLASS_NAMES), conf_thresh=conf_thresh)
 
         batch_idx = targets["batch_idx"].to(device)
         gt_cls_all = targets["cls"].squeeze(-1).to(device)
@@ -424,7 +478,6 @@ def evaluate_detection_metrics(
             tbox = gt_boxes_all[mask_gt]
 
             pred = detections[b]
-            pred = pred[pred[:, 4] >= conf_thresh]
 
             if collect_preds:
                 rec_meta = dataset_records[sample_cursor] if dataset_records and sample_cursor < len(dataset_records) else {}
