@@ -912,8 +912,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--swin-model", type=str, default=DEFAULT_SWIN_MODEL)
     parser.add_argument("--stream-mode", type=str, default="dual", choices=["dual", "stream_a", "stream_b", "yolo_only"])
     parser.add_argument("--fusion-mode", type=str, default="cross_attn", choices=["cross_attn", "concat"])
-    parser.add_argument("--use-dpgwa", type=lambda x: str(x).lower() not in {"false", "0", "no"}, default=True)
-    parser.add_argument("--share-swin-weights", type=lambda x: str(x).lower() in {"true", "1", "yes"}, default=False)
+    parser.add_argument(
+        "--use-dpgwa",
+        nargs="?",
+        const=True,
+        type=lambda x: x if isinstance(x, bool) else str(x).lower() not in {"false", "0", "no"},
+        default=True,
+    )
+    parser.add_argument(
+        "--share-swin-weights",
+        nargs="?",
+        const=True,
+        type=lambda x: x if isinstance(x, bool) else str(x).lower() in {"true", "1", "yes"},
+        default=False,
+    )
     parser.add_argument("--max-stage", type=int, default=5, choices=range(6))
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--batch", type=int, default=8)
