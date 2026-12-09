@@ -14,11 +14,13 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import json
 import logging
 import random
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -615,21 +617,26 @@ def train_one_epoch(
     comp_sums: dict[str, float] = {"box_loss": 0.0, "cls_loss": 0.0, "dfl_loss": 0.0}
     steps = 0
 
+    amp_ctx = (
+        torch.amp.autocast(device_type="cuda", enabled=True)
+        if (use_amp and device.type == "cuda")
+        else contextlib.nullcontext()
+    )
     for img_a, img_b, targets in loader:
-        img_a = img_a.to(device, non_blocking=True)
-        img_b = img_b.to(device, non_blocking=True)
-        batch_dev = {k: v.to(device, non_blocking=True) for k, v in targets.items()}
+        img_a = img_a.to(device, non_blocking=(device.type == "cuda"))
+        img_b = img_b.to(device, non_blocking=(device.type == "cuda"))
+        batch_dev = {k: v.to(device, non_blocking=(device.type == "cuda")) for k, v in targets.items()}
         bsz = max(1, int(img_a.shape[0]))
 
         optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+        with amp_ctx:
             preds = model(img_a, img_b)
             loss_vec, loss_items = model.compute_loss(preds, batch_dev)
             # E2EDetectLoss multiplies each head loss by batch_size; divide by bsz for
             # batch-size-invariant AdamW updates and gradient clipping.
             loss = loss_vec.sum() / bsz
 
-        if scaler is not None and use_amp:
+        if scaler is not None and use_amp and device.type == "cuda":
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)
@@ -972,6 +979,7 @@ def run_dry_run_suite(yolo_variant: str, img_size: int, device: torch.device) ->
 
 def run_training(args: argparse.Namespace) -> dict[str, Any]:
     """Run full Two-Phase training and single best-checkpoint test evaluation on one CV fold."""
+    t_run_start = time.perf_counter()
     seed_everything(args.seed)
     device, use_amp = select_device_and_amp(args.device)
     folds_path = resolve_project_path(args.folds_json).resolve()
@@ -1063,14 +1071,17 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 args.epochs_p1, args.max_stage, p1_params_m, device, use_amp)
 
     opt_p1 = torch.optim.AdamW(model.parameter_groups(args.lr, args.lr, args.weight_decay))
+    warmup_p1 = min(1 if args.epochs_p1 <= 10 else 2, max(0, args.epochs_p1 - 1))
     sched_p1 = build_warmup_cosine_scheduler(
-        opt_p1, total_epochs=args.epochs_p1, warmup_epochs=min(2, max(0, args.epochs_p1 - 1)), min_lr_ratio=0.01
+        opt_p1, total_epochs=args.epochs_p1, warmup_epochs=warmup_p1, min_lr_ratio=0.01
     )
 
     for epoch in range(1, args.epochs_p1 + 1):
+        t_ep = time.perf_counter()
         loss, loss_comps = train_one_epoch(model, train_loader, opt_p1, scaler, device, use_amp)
         sched_p1.step()
         metrics = evaluate_validation_map(model, val_loader, device, args.imgsz)
+        ep_sec = round(time.perf_counter() - t_ep, 2)
         row = {
             "phase": 1,
             "epoch": epoch,
@@ -1078,11 +1089,12 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             "box_loss": round(loss_comps["box_loss"], 4),
             "cls_loss": round(loss_comps["cls_loss"], 4),
             "dfl_loss": round(loss_comps["dfl_loss"], 4),
+            "epoch_s": ep_sec,
             **metrics,
         }
         history.append(row)
-        LOGGER.info("[P1 %d/%d] loss=%.4f (box=%.3f cls=%.3f dfl=%.3f) | val mAP50=%.4f | mAP50-95=%.4f",
-                    epoch, args.epochs_p1, loss,
+        LOGGER.info("[P1 %d/%d] %.1fs | loss=%.4f (box=%.3f cls=%.3f dfl=%.3f) | val mAP50=%.4f | mAP50-95=%.4f",
+                    epoch, args.epochs_p1, ep_sec, loss,
                     loss_comps["box_loss"], loss_comps["cls_loss"], loss_comps["dfl_loss"],
                     metrics["mAP50"], metrics["mAP50_95"])
         if metrics["mAP50"] > best_map50:
@@ -1114,15 +1126,18 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     (run_dir / "config.json").write_text(json.dumps(config_summary, indent=2), encoding="utf-8")
 
     opt_p2 = torch.optim.AdamW(p2_groups)
+    warmup_p2 = min(2 if args.epochs_p2 <= 20 else 3, max(0, args.epochs_p2 - 1))
     sched_p2 = build_warmup_cosine_scheduler(
-        opt_p2, total_epochs=args.epochs_p2, warmup_epochs=min(3, max(0, args.epochs_p2 - 1)), min_lr_ratio=0.01
+        opt_p2, total_epochs=args.epochs_p2, warmup_epochs=warmup_p2, min_lr_ratio=0.01
     )
 
     no_improve = 0
     for epoch in range(1, args.epochs_p2 + 1):
+        t_ep = time.perf_counter()
         loss, loss_comps = train_one_epoch(model, train_loader, opt_p2, scaler, device, use_amp)
         sched_p2.step()
         metrics = evaluate_validation_map(model, val_loader, device, args.imgsz)
+        ep_sec = round(time.perf_counter() - t_ep, 2)
         global_epoch = args.epochs_p1 + epoch
         row = {
             "phase": 2,
@@ -1131,11 +1146,12 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             "box_loss": round(loss_comps["box_loss"], 4),
             "cls_loss": round(loss_comps["cls_loss"], 4),
             "dfl_loss": round(loss_comps["dfl_loss"], 4),
+            "epoch_s": ep_sec,
             **metrics,
         }
         history.append(row)
-        LOGGER.info("[P2 %d/%d] loss=%.4f (box=%.3f cls=%.3f dfl=%.3f) | val mAP50=%.4f | mAP50-95=%.4f",
-                    epoch, args.epochs_p2, loss,
+        LOGGER.info("[P2 %d/%d] %.1fs | loss=%.4f (box=%.3f cls=%.3f dfl=%.3f) | val mAP50=%.4f | mAP50-95=%.4f",
+                    epoch, args.epochs_p2, ep_sec, loss,
                     loss_comps["box_loss"], loss_comps["cls_loss"], loss_comps["dfl_loss"],
                     metrics["mAP50"], metrics["mAP50_95"])
         if metrics["mAP50"] > best_map50:
@@ -1159,6 +1175,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     test_eval = evaluate_detection_metrics(model, test_loader, device, args.imgsz, collect_preds=True)
     image_preds = test_eval.pop("image_predictions", [])
 
+    wall_clock_min = round((time.perf_counter() - t_run_start) / 60.0, 3)
     fold_metrics = {
         "fold": args.fold,
         "run_name": args.run_name,
@@ -1168,6 +1185,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "max_stage": args.max_stage,
         "best_epoch": best_epoch,
         "best_val_mAP50": round(float(best_map50), 6),
+        "wall_clock_min": wall_clock_min,
         "total_params_M": total_params_m,
         "gflops": gflops,
         "unfrozen_swin_blocks": unfrozen_blocks,

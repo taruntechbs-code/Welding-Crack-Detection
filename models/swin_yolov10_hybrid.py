@@ -15,6 +15,7 @@ Architecture:
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import timm
@@ -314,7 +315,8 @@ class SwinYOLOv10Hybrid(nn.Module):
                 return {k: _to_fp32(v) for k, v in obj.items()}
             return obj
 
-        with torch.amp.autocast(device_type=model_device.type, enabled=False):
+        ctx = torch.amp.autocast(device_type="cuda", enabled=False) if model_device.type == "cuda" else contextlib.nullcontext()
+        with ctx:
             return criterion(_to_fp32(preds), batch)
 
     def _active_swin_encoders(self) -> list[tuple[str, nn.Module]]:

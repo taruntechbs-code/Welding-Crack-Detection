@@ -139,6 +139,7 @@ def make_train_args(base_args: argparse.Namespace, spec: ExperimentSpec, fold_id
         mosaic=base_args.mosaic,
         use_train_offline_aug=getattr(base_args, "use_train_offline_aug", False),
         aug_target_per_class=getattr(base_args, "aug_target_per_class", 0),
+        cache_ram=getattr(base_args, "cache_ram", True),
         device=base_args.device,
         seed=base_args.seed,
         no_pretrained=base_args.no_pretrained,
@@ -244,11 +245,22 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
     for spec in specs:
         fold_results: list[dict[str, Any]] = []
         for fold_idx in range(num_folds):
-            run_dir = out_dir / "runs" / f"{spec.run_name}_fold{fold_idx}"
-            metrics_file = run_dir / f"fold_{fold_idx}_metrics.json"
-            preds_file = run_dir / f"fold_{fold_idx}_test_preds.json"
+            run_candidates = [
+                out_dir / "runs" / f"{spec.run_name}_fold{fold_idx}",
+                out_dir / f"{spec.run_name}_fold{fold_idx}",
+            ]
+            existing_pair = next(
+                (
+                    (cand / f"fold_{fold_idx}_metrics.json", cand / f"fold_{fold_idx}_test_preds.json")
+                    for cand in run_candidates
+                    if (cand / f"fold_{fold_idx}_metrics.json").is_file()
+                    and (cand / f"fold_{fold_idx}_test_preds.json").is_file()
+                ),
+                None,
+            )
 
-            if args.resume and metrics_file.is_file() and preds_file.is_file():
+            if args.resume and existing_pair is not None:
+                metrics_file, _ = existing_pair
                 LOGGER.info("[RESUME] Skipping completed %s fold %d (%s)", spec.run_name, fold_idx, metrics_file)
                 fold_results.append(json.loads(metrics_file.read_text(encoding="utf-8")))
                 skipped_by_resume += 1
