@@ -13,6 +13,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 class MultiHeadCrossAttention2D(nn.Module):
@@ -49,14 +50,33 @@ class MultiHeadCrossAttention2D(nn.Module):
         k = self.w_k(t_b).view(bsz, num_tokens, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.w_v(t_b).view(bsz, num_tokens, self.num_heads, self.head_dim).transpose(1, 2)
 
-        # Memory-efficient SDPA avoids materializing a 6400x6400 attention matrix on T4
-        attn = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            dropout_p=self.dropout_p if self.training else 0.0,
-            is_causal=False,
-        )
+        # Memory-efficient SDPA avoids materializing a 6400x6400 attention matrix on CUDA.
+        # On MPS, PyTorch's SDPA materializes the full (B, H, N, N) FP32 matrix, which
+        # exceeds INT_MAX and 24 GB RAM at P3 (N=6400, B=8). Checkpointing batch=1 SDPA
+        # slices keeps peak MPS memory ~1.3 GB with exact mathematical equivalence.
+        attn_elems = bsz * self.num_heads * num_tokens * num_tokens
+        if q.device.type == "mps" and attn_elems > 500_000_000:
+            drop_p = self.dropout_p if self.training else 0.0
+
+            def _sdpa_slice(qi: torch.Tensor, ki: torch.Tensor, vi: torch.Tensor) -> torch.Tensor:
+                return F.scaled_dot_product_attention(qi, ki, vi, dropout_p=drop_p, is_causal=False)
+
+            if self.training and torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
+                attn_chunks = [
+                    checkpoint(_sdpa_slice, q[i : i + 1], k[i : i + 1], v[i : i + 1], use_reentrant=False)
+                    for i in range(bsz)
+                ]
+            else:
+                attn_chunks = [_sdpa_slice(q[i : i + 1], k[i : i + 1], v[i : i + 1]) for i in range(bsz)]
+            attn = torch.cat(attn_chunks, dim=0)
+        else:
+            attn = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                dropout_p=self.dropout_p if self.training else 0.0,
+                is_causal=False,
+            )
         attn = attn.transpose(1, 2).contiguous().view(bsz, num_tokens, ch)
         z = self.norm(t_a + self.dropout(self.out_proj(attn)))
         return z.transpose(1, 2).contiguous().view(bsz, ch, height, width)
