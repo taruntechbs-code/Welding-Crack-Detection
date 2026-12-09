@@ -29,10 +29,13 @@ from PIL import Image
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA_DIR = PROJECT_ROOT / "Classwise_Weld_Dataset"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "outputs" / "phase1"
+DEFAULT_CLEAN_LABELS_DIR = PROJECT_ROOT / "data_processed" / "labels_clean"
 DEFAULT_DATA_YAML = PROJECT_ROOT / "configs" / "data.yaml"
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 AUG_SUFFIX_RE = re.compile(r"_aug\d+$", re.IGNORECASE)
+BORDER_BOX_MIN_W = 0.95
+BORDER_BOX_MIN_H = 0.95
 
 CLASS_CODES = {
     0: "BT_3",
@@ -531,6 +534,97 @@ def build_synthetic_dataset(root: Path) -> None:
     write_sample("BT_3", "BT_3_DUP_SAME_orig", dup_bytes, dup_boxes)
 
 
+def is_border_artifact_box(box: BoundingBox) -> bool:
+    """Return True for whole-image frame boxes covering >95% width and >95% height."""
+    return box.width > BORDER_BOX_MIN_W and box.height > BORDER_BOX_MIN_H
+
+
+def strip_border_artifacts_and_write_clean_labels(
+    records: list[ImageRecord],
+    clean_labels_dir: Path,
+) -> tuple[list[ImageRecord], dict[str, Any]]:
+    """Strip whole-image border boxes (w>0.95 & h>0.95) and write cleaned .txt files without touching raw labels."""
+    if clean_labels_dir.exists():
+        # Remove stale .txt files from prior runs inside clean_labels_dir only
+        for old_txt in clean_labels_dir.rglob("*.txt"):
+            old_txt.unlink()
+
+    cleaned_records: list[ImageRecord] = []
+    excluded_records: list[dict[str, Any]] = []
+    excluded_per_class: dict[str, int] = defaultdict(int)
+    border_boxes_stripped = 0
+    wide_weld_band_boxes = 0
+    localized_defect_boxes = 0
+
+    for rec in records:
+        kept_boxes = tuple(b for b in rec.boxes if not is_border_artifact_box(b))
+        stripped_boxes = [b for b in rec.boxes if is_border_artifact_box(b)]
+        border_boxes_stripped += len(stripped_boxes)
+
+        if not kept_boxes:
+            excluded_per_class[rec.class_folder] += 1
+            excluded_records.append(
+                {
+                    "image": rec.rel_image,
+                    "label": rec.rel_label,
+                    "class_folder": rec.class_folder,
+                    "md5": rec.md5,
+                    "stripped_boxes": [
+                        {
+                            "class_id": b.class_id,
+                            "xc": round(b.x_center, 6),
+                            "yc": round(b.y_center, 6),
+                            "w": round(b.width, 6),
+                            "h": round(b.height, 6),
+                        }
+                        for b in stripped_boxes
+                    ],
+                }
+            )
+            continue
+
+        out_lbl = clean_labels_dir / rec.rel_label
+        out_lbl.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            f"{b.class_id} {b.x_center:.10f} {b.y_center:.10f} {b.width:.10f} {b.height:.10f}"
+            for b in kept_boxes
+        ]
+        out_lbl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        for b in kept_boxes:
+            if b.width > 0.90 and b.height <= 0.95:
+                wide_weld_band_boxes += 1
+            else:
+                localized_defect_boxes += 1
+
+        cleaned_records.append(
+            ImageRecord(
+                rel_image=rec.rel_image,
+                rel_label=rec.rel_label,
+                class_folder=rec.class_folder,
+                md5=rec.md5,
+                width_px=rec.width_px,
+                height_px=rec.height_px,
+                boxes=kept_boxes,
+            )
+        )
+
+    report = {
+        "rule": f"Strip boxes with width > {BORDER_BOX_MIN_W} and height > {BORDER_BOX_MIN_H}",
+        "clean_labels_dir": str(clean_labels_dir),
+        "total_originals_before_filter": len(records),
+        "border_boxes_stripped_count": border_boxes_stripped,
+        "excluded_border_only_count": len(excluded_records),
+        "retained_clean_originals_count": len(cleaned_records),
+        "remaining_total_boxes": wide_weld_band_boxes + localized_defect_boxes,
+        "wide_weld_band_boxes_remaining": wide_weld_band_boxes,
+        "localized_defect_boxes_remaining": localized_defect_boxes,
+        "excluded_per_class_counts": dict(sorted(excluded_per_class.items())),
+        "excluded_records": excluded_records,
+    }
+    return cleaned_records, report
+
+
 def run_audit(
     data_dir: Path,
     output_dir: Path,
@@ -538,10 +632,18 @@ def run_audit(
     mp_name: str,
     seed: int,
     update_yaml: bool,
+    clean_labels_dir: Path | None = DEFAULT_CLEAN_LABELS_DIR,
 ) -> None:
-    """Execute full Phase 1 audit, deduplication, split generation, and reporting."""
+    """Execute full Phase 1 audit, deduplication, border-artifact cleaning, split generation, and reporting."""
     class_names = build_class_names(mp_name)
-    records, dedup_report = discover_and_deduplicate(data_dir)
+    raw_records, dedup_report = discover_and_deduplicate(data_dir)
+
+    border_report: dict[str, Any] | None = None
+    if clean_labels_dir is not None:
+        records, border_report = strip_border_artifacts_and_write_clean_labels(raw_records, clean_labels_dir)
+    else:
+        records = raw_records
+
     table1_df = compute_table1_stats(records, class_names)
     folds_payload = generate_5fold_cv(records, seed=seed)
     split_payload, fixed_splits = generate_fixed_70_15_15(records, seed=seed)
@@ -549,6 +651,8 @@ def run_audit(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "duplicates_removed.json").write_text(json.dumps(dedup_report, indent=2), encoding="utf-8")
+    if border_report is not None:
+        (output_dir / "excluded_border_only_69.json").write_text(json.dumps(border_report, indent=2), encoding="utf-8")
     (output_dir / "folds_5cv.json").write_text(json.dumps(folds_payload, indent=2), encoding="utf-8")
     (output_dir / "split_70_15_15.json").write_text(json.dumps(split_payload, indent=2), encoding="utf-8")
     table1_df.to_csv(output_dir / "table1_raw_stats.csv", index=False)
@@ -566,9 +670,19 @@ def run_audit(
     print(f"Empty label files skipped: {dedup_report['empty_label_count']}")
     print(f"Exact MD5 duplicate groups: {dedup_report['duplicate_groups_count']}")
     print(f"Exact MD5 duplicate files removed: {dedup_report['duplicates_removed_count']}")
-    print(f"Unique original images retained: {dedup_report['unique_originals_retained']}")
+    print(f"Unique originals before border filter: {dedup_report['unique_originals_retained']}")
+    if border_report is not None:
+        print(f"Whole-image border boxes stripped (w>0.95 & h>0.95): {border_report['border_boxes_stripped_count']}")
+        print(f"Border-only images excluded: {border_report['excluded_border_only_count']} -> {border_report['excluded_per_class_counts']}")
+        print(f"Clean localized originals retained: {border_report['retained_clean_originals_count']}")
+        print(
+            f"Remaining boxes breakdown: total={border_report['remaining_total_boxes']}, "
+            f"wide_weld_band(w>0.90,h<=0.95)={border_report['wide_weld_band_boxes_remaining']}, "
+            f"localized_defect={border_report['localized_defect_boxes_remaining']}"
+        )
+        print(f"Clean labels written to: {clean_labels_dir}")
 
-    print("\n=== TABLE I: RAW DATASET STATS (UNIQUE ORIGINALS) ===")
+    print("\n=== TABLE I: CLEAN DATASET STATS (UNIQUE LOCALIZED ORIGINALS) ===")
     print(table1_df.to_string(index=False))
 
     print("\n=== BOUNDING-BOX AREA CHECK (THRESHOLD: MEDIAN > 40% IMAGE AREA) ===")
@@ -591,7 +705,7 @@ def run_audit(
     print("  [PASS] 0 _augN files present in train/val/test across all splits.")
     print("  [PASS] 0 MD5 hash overlaps across train/val/test in all 5 folds and 70/15/15.")
     print(
-        f"  [PASS] Every unique original ({len(records)}) appears in test in exactly 1 of 5 folds."
+        f"  [PASS] Every unique clean original ({len(records)}) appears in test in exactly 1 of 5 folds."
     )
     print(f"Artifacts saved to: {output_dir}")
 
@@ -608,6 +722,8 @@ def parse_args() -> argparse.Namespace:
         help="Semantic label for class 4 (MP_2).",
     )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--clean-labels-dir", type=Path, default=DEFAULT_CLEAN_LABELS_DIR)
+    parser.add_argument("--keep-border-boxes", action="store_true", help="Do not strip w>0.95 & h>0.95 border boxes.")
     parser.add_argument("--data-yaml", type=Path, default=DEFAULT_DATA_YAML)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-update-data-yaml", action="store_true")
@@ -627,6 +743,7 @@ def main() -> None:
             tmp_path = Path(tmp_dir)
             synthetic_data = tmp_path / "Classwise_Weld_Dataset"
             synthetic_out = tmp_path / "outputs_phase1"
+            synthetic_clean_labels = tmp_path / "labels_clean"
             build_synthetic_dataset(synthetic_data)
             print("[DRY-RUN] Running Phase 1 audit on temporary synthetic dataset...")
             run_audit(
@@ -636,9 +753,11 @@ def main() -> None:
                 mp_name=args.mp_name,
                 seed=args.seed,
                 update_yaml=False,
+                clean_labels_dir=None if args.keep_border_boxes else synthetic_clean_labels,
             )
         return
 
+    clean_dir = None if args.keep_border_boxes else resolve_project_path(args.clean_labels_dir).resolve()
     run_audit(
         data_dir=resolve_project_path(args.data_dir).resolve(),
         output_dir=resolve_project_path(args.output_dir).resolve(),
@@ -646,6 +765,7 @@ def main() -> None:
         mp_name=args.mp_name,
         seed=args.seed,
         update_yaml=not args.no_update_data_yaml,
+        clean_labels_dir=clean_dir,
     )
 
 
